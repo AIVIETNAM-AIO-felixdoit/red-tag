@@ -9,6 +9,7 @@
 ![Python](https://img.shields.io/badge/service-Python%20%2B%20SQLite-35a853)
 ![Dark Factory Hackathon](https://img.shields.io/badge/Dark%20Factory-2026-d6452f)
 
+- **[2-minute video](https://youtu.be/1LSRxsOIACw)**: the factory at work in its room
 - **[FACTORY.md](FACTORY.md)**: seats, setup, design choices, cost and what went wrong
 - **[mandates/](mandates/)**: the four standing instructions, one file per seat
 - **[room.json](room.json)**: the full session log of the submitted run
