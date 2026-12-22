@@ -28,6 +28,7 @@ class Fleet:
         self.releases = {}
         self.advisories = {}
         self.by_package = defaultdict(dict)
+        self.coverage = defaultdict(dict)
         self.inventory = {did: {} for did in self.deployments}
         self.opened = {}
         self.planned = set()
@@ -52,9 +53,19 @@ class Fleet:
         require(aid in self.advisories, 404, "not_found")
         return self.advisories[aid]
 
-    def update_exposure(self, did, aid, spans, value):
+    def affected(self, name, value):
+        if value is None:
+            return frozenset()
+        cache = self.coverage[name]
+        if value not in cache:
+            v = version(value)
+            cache[value] = frozenset(aid for aid, spans in self.by_package[name].items()
+                                     if covered(v, spans))
+        return cache[value]
+
+    def update_exposure(self, did, aid, exposed):
         key = did, aid
-        if value is not None and covered(value, spans):
+        if exposed:
             if key not in self.opened:
                 self.opened[key] = self.day, deadline(self.day, self.advisories[aid]["severity"])
                 self.order = None
@@ -130,10 +141,11 @@ class Fleet:
             spans = [(version(s["introduced"]) if s["introduced"] else None,
                       version(s["fixed"]) if s["fixed"] else None) for s in body["ranges"]]
             self.by_package[name][aid] = spans
+            self.coverage.pop(name, None)
             self.day = day
             for did, packages in self.inventory.items():
                 if name in packages:
-                    self.update_exposure(did, aid, spans, version(packages[name]))
+                    self.update_exposure(did, aid, covered(version(packages[name]), spans))
             result = 201, {"advisory": adv}
         elif action == "exploited":
             adv = self.advisories[target]
@@ -159,9 +171,10 @@ class Fleet:
             self.day = day
             for name in old.keys() | new.keys():
                 if old.get(name) != new.get(name):
-                    value = version(new[name]) if name in new else None
-                    for aid, spans in self.by_package.get(name, {}).items():
-                        self.update_exposure(target, aid, spans, value)
+                    before = self.affected(name, old.get(name))
+                    after = self.affected(name, new.get(name))
+                    for aid in before ^ after:
+                        self.update_exposure(target, aid, aid in after)
             self.inventory[target] = new
             dep.update(last_scan_day=day, packages=sorted(body["packages"], key=lambda p: p["package"]))
             result = 200, {"deployment": dep}

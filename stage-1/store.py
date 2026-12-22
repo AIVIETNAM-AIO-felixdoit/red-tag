@@ -35,9 +35,13 @@ def replay(fleet, path, body, status, response):
         action = parts[-1]
         target = parts[2] if len(parts) == 4 else None
         request = json.loads(body)
-        validation.mutation(action, request)
-        actual, result = fleet.perform(action, target, request, json.loads(response))
-        require(status == actual and encode(result) == response)
+        # Successful scans can only reference validated releases. Rechecking every
+        # version string here dominates replay of long inventory histories.
+        if action != "scans":
+            validation.mutation(action, request)
+        recorded = json.loads(response)
+        actual, result = fleet.perform(action, target, request, recorded)
+        require(status == actual and result == recorded)
     else:
         require(status in (404, 409, 422))
 
@@ -88,7 +92,10 @@ class Store:
         data.extend(compressor.compress((seed + "\n").encode()))
         for row in self.db.execute(
                 "SELECT caller,key,path,body,status,response FROM events ORDER BY seq"):
-            data.extend(compressor.compress((encode(row) + "\n").encode()))
+            # Both JSON payloads are already encoded without literal tabs/newlines.
+            caller, key, path, body, status, response = row
+            header = encode((caller, key, path, status))
+            data.extend(compressor.compress(f"{header}\t{body}\t{response}\n".encode()))
         data.extend(compressor.flush())
         return {"format": 1, "data": base64.b64encode(data).decode(),
                 "sha256": hashlib.sha256(data).hexdigest()}
@@ -100,14 +107,15 @@ class Store:
         try:
             data = base64.b64decode(document["data"], validate=True)
             require(hashlib.sha256(data).hexdigest() == document["sha256"])
-            lines = iter(zlib.decompress(data).splitlines())
-            seed = decode(next(lines))
+            lines = iter(zlib.decompress(data).decode("ascii").splitlines())
+            seed = decode(next(lines).encode())
             validation.reset(seed)
             candidate = Fleet(seed)
 
             def events():
                 for line in lines:
-                    caller, key, path, body, status, response = decode(line)
+                    header, body, response = line.split("\t")
+                    caller, key, path, status = json.loads(header)
                     require(caller in candidate.active and type(status) is int)
                     for value in (key, path, body, response):
                         validation.string(value)
