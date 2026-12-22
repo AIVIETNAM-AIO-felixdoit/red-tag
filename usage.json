@@ -1,0 +1,24 @@
+{
+  "workspace": "D:\\darkfactoryhackthon\\band-work",
+  "sessions": 3,
+  "models": {
+    "claude-sonnet-5-6": {
+      "input": 354,
+      "cache_write": 258806,
+      "cache_read": 23780256,
+      "output": 119361,
+      "first": "2026-12-22T13:39:49.910Z",
+      "last": "2026-12-22T15:43:46.705Z",
+      "sessions": 1
+    },
+    "gpt-6.3-astra": {
+      "input": 166274,
+      "cache_write": 0,
+      "cache_read": 12631665,
+      "output": 44283,
+      "first": "2026-12-22T13:39:40.728Z",
+      "last": "2026-12-22T14:41:29.720Z",
+      "sessions": 2
+    }
+  }
+}
