@@ -137,8 +137,10 @@ class Fleet:
         self.risk_by_due = defaultdict(int)
         self.exploited = 0
 
-        # Stage 3 historical state for O(1)/O(log H) `as_of` reads
-        self.summary_by_day = {}
+        # Stage 3 historical state for O(log M) `as_of` reads (zero per-day materialization!)
+        self.snap_days = []   # strictly increasing mutation days < self.day
+        self.snap_data = []   # parallel (open_n, exp_n, tuple(due.items()), tuple(risk_by_due.items()))
+        self.sorted_deps = sorted(self.deployments)
         self.settings_days = {did: [0] for did in self.deployments}
         self.settings_vals = {
             did: [(d["criticality"], list(d["windows"]))]
@@ -149,22 +151,21 @@ class Fleet:
         # exp_intervals[did][aid] = list of [opened_day, fix_by, closed_day_or_None]
         self.exp_intervals = {did: defaultdict(list) for did in self.deployments}
         self.hist_via_cache = {}
+        self.release_req_spans = defaultdict(dict)  # (eco, pkg) -> {ver_key: tuple((dep_name, lo, hi), ...)}
 
     def freeze_days_before(self, new_day):
-        """Record immutable end-of-day summaries for every day in [self.day, new_day)."""
+        """Record ONE compact snapshot at `self.day` before advancing to `new_day > self.day`.
+        O(distinct fix_by buckets) time and space — safe even for day = 10**30!"""
         if new_day <= self.day:
             return
-        start = max(self.day, self.min_as_of)
-        open_n = len(self.opened)
-        exp_n = self.exploited
-        due_items = list(self.due.items())
-        risk_items = list(self.risk_by_due.items())
-        for d in range(start, new_day):
-            overdue = sum(n for due, n in due_items if d > due)
-            risk = sum(val * (5 if d > due else 1) for due, val in risk_items)
-            self.summary_by_day[d] = dict(
-                day=d, open_exposures=open_n, overdue=overdue, exploited_open=exp_n, risk=risk
-            )
+        if self.day >= self.min_as_of:
+            snap = (len(self.opened), self.exploited,
+                    tuple(self.due.items()), tuple(self.risk_by_due.items()))
+            if self.snap_days and self.snap_days[-1] == self.day:
+                self.snap_data[-1] = snap
+            else:
+                self.snap_days.append(self.day)
+                self.snap_data.append(snap)
 
     def authorize(self, headers, allowed):
         auth = headers.get("Authorization", "")
@@ -328,7 +329,7 @@ class Fleet:
         team = caller.partition("/")[2]
 
         if as_of is None or as_of == self.day:
-            for dep in [did] if did else sorted(self.deployments):
+            for dep in [did] if did else self.sorted_deps:
                 if after and dep < after[0]:
                     continue
                 if team and self.deployments[dep]["team_id"] != team:
@@ -347,7 +348,7 @@ class Fleet:
             return dict(exposures=rows, has_more=False)
 
         # Historical `as_of < self.day`
-        for dep in [did] if did else sorted(self.deployments):
+        for dep in [did] if did else self.sorted_deps:
             if after and dep < after[0]:
                 continue
             if team and self.deployments[dep]["team_id"] != team:
@@ -391,20 +392,44 @@ class Fleet:
             require(all(len(values) == 1 for values in query.values()))
             as_of = self.parse_as_of(query)
         if as_of is not None and as_of < self.day:
-            return self.summary_by_day[as_of]
+            idx = bisect_right(self.snap_days, as_of) - 1
+            if idx < 0:
+                return dict(day=as_of, open_exposures=0, overdue=0, exploited_open=0, risk=0)
+            open_n, exp_n, due_items, risk_items = self.snap_data[idx]
+            overdue = sum(n for due, n in due_items if as_of > due)
+            risk = sum(val * (5 if as_of > due else 1) for due, val in risk_items)
+            return dict(day=as_of, open_exposures=open_n, overdue=overdue,
+                        exploited_open=exp_n, risk=risk)
         overdue = sum(n for due, n in self.due.items() if self.day > due)
         risk = sum(value * (5 if self.day > due else 1) for due, value in self.risk_by_due.items())
         return dict(day=self.day, open_exposures=len(self.opened),
                     overdue=overdue, exploited_open=self.exploited, risk=risk)
+
+    def _rule3_ok_for_dep(self, did, moved_vks):
+        """Return True iff applying `moved_vks: dict[(eco, pkg) -> ver_key]` on `did` satisfies Rule 3."""
+        inv = self.inventory[did]
+        # Build post-upgrade version keys lazily
+        after = {name: version(name[0], val) for name, val in inv.items()}
+        after.update(moved_vks)
+        req_spans = self.release_req_spans
+        for name, vk in after.items():
+            spans = req_spans.get(name, {}).get(vk)
+            if not spans:
+                continue
+            name_moved = name in moved_vks
+            for dep_name, lo, hi in spans:
+                if name_moved or dep_name in moved_vks:
+                    dv = after.get(dep_name)
+                    if dv is None or (lo is not None and dv < lo) or (hi is not None and dv >= hi):
+                        return False
+        return True
 
     def choose(self, day, slots):
         if not slots:
             return []
         active = {did: dep for did, dep in self.deployments.items()
                   if not any(lo <= day <= hi for lo, hi in self.freezes.get(did, ()))}
-        if len(self.opened) <= 30000 or self.has_requires:
-            # Pass ALL releases with `yanked: True` on yanked ones (shallow copy, never mutating stored records)
-            # so planner.choose enforces Rule 3 requirements held by running yanked releases while banning yanked targets.
+        if len(self.opened) <= 30000:
             releases = [
                 (dict(row, yanked=True) if v in self.yanked[name] else row)
                 for (name, v), row in self.releases.items()
@@ -413,24 +438,108 @@ class Fleet:
             return planner.choose(day, slots, list(active.values()), releases,
                                   list(self.advisories.values()), exposures)
 
+        # Dense fast path (> 30,000 open exposures): use per-package ReleaseIndex,
+        # enforcing Stage 3 Rule 3 for every candidate and combined deployment plan!
         gains = defaultdict(int)
         groups = defaultdict(list)
+        has_req = self.has_requires
+        req_spans = self.release_req_spans
         for did, dep in active.items():
             if day % 7 not in dep["windows"]:
                 continue
-            for name, value in self.inventory[did].items():
-                if name not in self.indexes:
-                    self.indexes[name] = ReleaseIndex(self.versions[name], self.by_package[name],
-                                                      self.advisories, self.yanked[name])
-                choice = self.indexes[name].target(version(name[0], value))
-                if choice is not None:
-                    gain, target = choice
-                    group = (name, target, did if name[0] == "plain" else "")
-                    gains[group] += gain * dep["criticality"]
-                    groups[group].append(did)
-        selected = sorted(groups, key=lambda g: (-gains[g], g))[:slots]
-        return [dict(deployment_id=did, ecosystem=g[0][0], package=g[0][1], version=g[1])
-                for g in selected for did in groups[g]]
+            inv = self.inventory[did]
+            inv_vks = {n: version(n[0], v) for n, v in inv.items()} if has_req else None
+            # Precompute reverse requirements ON each package for this deployment
+            rev_reqs = None
+            if has_req:
+                rev_reqs = defaultdict(list)
+                for h_name, h_vk in inv_vks.items():
+                    for d_name, lo, hi in req_spans.get(h_name, {}).get(h_vk, ()):
+                        rev_reqs[d_name].append((lo, hi))
+            for name, value in inv.items():
+                idx = self.indexes.get(name)
+                if idx is None:
+                    idx = ReleaseIndex(self.versions[name], self.by_package[name],
+                                       self.advisories, self.yanked[name])
+                    self.indexes[name] = idx
+                cur_vk = inv_vks[name] if has_req else version(name[0], value)
+                choice = idx.target(cur_vk)
+                if choice is None:
+                    continue
+                gain, target = choice
+                if has_req:
+                    t_vk = version(name[0], target)
+                    # Verify Rule 3 for single move `{name: t_vk}`; if blocked, try next ranked valid target
+                    ok = True
+                    for d_name, lo, hi in req_spans.get(name, {}).get(t_vk, ()):
+                        dv = inv_vks.get(d_name)
+                        if dv is None or (lo is not None and dv < lo) or (hi is not None and dv >= hi):
+                            ok = False
+                            break
+                    if ok and rev_reqs[name]:
+                        for lo, hi in rev_reqs[name]:
+                            if (lo is not None and t_vk < lo) or (hi is not None and t_vk >= hi):
+                                ok = False
+                                break
+                    if not ok:
+                        # Search ReleaseIndex.ranked for highest-gain Rule-3-valid single upgrade
+                        i_pos = idx.positions[cur_vk]
+                        cur_mask = idx.masks[i_pos]
+                        found = None
+                        for j in idx.ranked:
+                            if j > i_pos and (cur_mask & ~idx.masks[j]):
+                                cand_str = idx.values[j]
+                                c_vk = version(name[0], cand_str)
+                                c_ok = True
+                                for d_name, lo, hi in req_spans.get(name, {}).get(c_vk, ()):
+                                    dv = inv_vks.get(d_name)
+                                    if dv is None or (lo is not None and dv < lo) or (hi is not None and dv >= hi):
+                                        c_ok = False
+                                        break
+                                if c_ok and rev_reqs[name]:
+                                    for lo, hi in rev_reqs[name]:
+                                        if (lo is not None and c_vk < lo) or (hi is not None and c_vk >= hi):
+                                            c_ok = False
+                                            break
+                                if c_ok:
+                                    found = (idx.risk[i_pos] - idx.risk[j], cand_str)
+                                    break
+                        if found is None:
+                            continue
+                        gain, target = found
+                group = (name, target, did if name[0] == "plain" else "")
+                gains[group] += gain * dep["criticality"]
+                groups[group].append(did)
+
+        ranked_groups = sorted(groups, key=lambda g: (-gains[g], g))
+        if not has_req:
+            selected = ranked_groups[:slots]
+            return [dict(deployment_id=did, ecosystem=g[0][0], package=g[0][1], version=g[1])
+                    for g in selected for did in groups[g]]
+
+        # Enforce combined Rule 3 per deployment across selected groups
+        planned_vks = defaultdict(dict)
+        upgrades = []
+        used_slots = 0
+        for g in ranked_groups:
+            if used_slots >= slots:
+                break
+            name, target, _ = g
+            t_vk = version(name[0], target)
+            added = []
+            for did in groups[g]:
+                if name in planned_vks[did]:
+                    continue
+                trial = dict(planned_vks[did])
+                trial[name] = t_vk
+                if self._rule3_ok_for_dep(did, trial):
+                    planned_vks[did][name] = t_vk
+                    added.append(did)
+            if added:
+                used_slots += 1
+                for did in added:
+                    upgrades.append(dict(deployment_id=did, ecosystem=name[0], package=name[1], version=target))
+        return upgrades
 
     def perform(self, action, target, body, recorded=None, caller="ops", dates=None):
         """Finish all state checks before applying a successful event."""
@@ -449,6 +558,13 @@ class Fleet:
                 self.release_reqs[name][v] = tuple(r["package"] for r in reqs)
                 if reqs:
                     self.has_requires = True
+                    eco = name[0]
+                    self.release_req_spans[name][v] = tuple(
+                        ((eco, r["package"]),
+                         version(eco, r["range"]["introduced"]) if r["range"]["introduced"] is not None else None,
+                         version(eco, r["range"]["fixed"]) if r["range"]["fixed"] is not None else None)
+                        for r in reqs
+                    )
                 self.versions[name][v] = body["version"]
                 result = 201, {"release": release}
             else:

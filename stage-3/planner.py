@@ -1128,6 +1128,15 @@ def _choose_with_requires(
     total_est_slots = sum(len(b["np_slots"]) + b["plain_cnt"] for b in bundles)
     use_gap_weight = total_est_slots <= slots * 2.5
 
+    # Bound active bundle pool on very large fleets to keep O(slots * B) tightly bounded
+    max_bundles = max(slots * 4 + 50, 300)
+    if len(bundles) > max_bundles:
+        def _raw_roi(b: dict[str, Any]) -> float:
+            c = max(1, len(b["np_slots"]) + b["plain_cnt"])
+            s = sum(m["gap_score"] if use_gap_weight else m["gain0"] for m in b["members"])
+            return s / c
+        bundles = heapq.nlargest(max_bundles, bundles, key=_raw_roi)
+
     while used_slots < slots:
         best_b: tuple[tuple[float, float, int, Any], int, list[dict[str, Any]], int, set[tuple[str, str, int]]] | None = None
         rem_slots = slots - used_slots

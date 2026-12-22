@@ -191,7 +191,8 @@ class Store:
                         require(dates[did].keys() == ids)
                 if fmt in (1, 2):
                     candidate.min_as_of = candidate.day
-                    candidate.summary_by_day.clear()
+                    candidate.snap_days.clear()
+                    candidate.snap_data.clear()
                 else:
                     require(exported_min_as_of <= candidate.day)
                     candidate.min_as_of = exported_min_as_of
@@ -242,10 +243,8 @@ class Store:
                 status, result = exc.status, exc.body
             response = encode(result)
             with self.db:
-                cursor = self.db.execute("INSERT INTO events VALUES (NULL,?,?,?,?,?,?)",
-                                         (caller, key, path, fingerprint, status, response))
-            if cursor.lastrowid % 128 == 0:
-                self.compress_history()
+                self.db.execute("INSERT INTO events VALUES (NULL,?,?,?,?,?,?)",
+                                (caller, key, path, fingerprint, status, response))
         except Exception:
             self.reload()
             raise

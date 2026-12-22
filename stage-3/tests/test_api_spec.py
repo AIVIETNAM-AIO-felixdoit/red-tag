@@ -403,6 +403,26 @@ class TestStage3ApiSpec(unittest.TestCase):
         self.assertEqual(st, 204, f"import failed: {st} {raw!r}")
         assert_history()
 
+    def test_huge_day_jump_does_not_hang_and_as_of_exact(self) -> None:
+        st, _, _ = self.client.request("POST", "/releases", body={"package": "libz", "version": "1.0.0", "day": 0}, token="tok-feed", idem_key="hd-r0")
+        self.assertEqual(st, 201)
+        st, _, _ = self.client.request("POST", "/advisories", body={"advisory_id": "A1", "package": "libz", "ranges": [{"introduced": None, "fixed": "2.0.0"}], "severity": 90, "likelihood": 100, "day": 0}, token="tok-feed", idem_key="hd-a0")
+        self.assertEqual(st, 201)
+        st, _, _ = self.client.request("POST", "/deployments/d1/scans", body={"day": 0, "packages": [{"package": "libz", "version": "1.0.0"}]}, token="tok-scanner", idem_key="hd-s0")
+        self.assertEqual(st, 200)
+
+        t0 = time.perf_counter()
+        st, _, _ = self.client.request("POST", "/releases", body={"package": "libz", "version": "2.0.0", "day": 10**30}, token="tok-feed", idem_key="hd-huge")
+        self.assertEqual(st, 201)
+        self.assertLess(time.perf_counter() - t0, 1.0)
+
+        st, s5, _ = self.client.request("GET", "/summary?as_of=5", token="tok-ops")
+        self.assertEqual(st, 200)
+        self.assertEqual(s5, {"day": 5, "open_exposures": 1, "overdue": 0, "exploited_open": 0, "risk": 270})
+        st, shuge, _ = self.client.request("GET", f"/summary?as_of={10**30 - 1}", token="tok-ops")
+        self.assertEqual(st, 200)
+        self.assertEqual(shuge, {"day": 10**30 - 1, "open_exposures": 1, "overdue": 1, "exploited_open": 0, "risk": 1350})
+
     # ------------------------------------------------------------------
     # R26: Optional Stage 2 -> Stage 3 upgrade import & min_as_of floor
     # ------------------------------------------------------------------
