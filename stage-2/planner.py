@@ -30,15 +30,10 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from functools import total_ordering
 import heapq
-import re
 from typing import Any
 
-try:
-    import versions as _versions_mod
-except ImportError:  # pragma: no cover - fallback for standalone testing
-    _versions_mod = None
+import versions
 
 
 HORIZON_DAYS = 14
@@ -48,123 +43,8 @@ HORIZON_MAX_SLOTS = 150
 HORIZON_MAX_EXPOSURES = 8000
 
 
-# ---------------------------------------------------------------------------
-# Fallback canonical version keys (used only if `versions.py` is absent)
-# ---------------------------------------------------------------------------
-
-_HERON_RE = re.compile(
-    r"^(?:(\d+)!)?(\d+(?:\.\d+){0,4})(?:(\.dev|\.post|rc|a|b)(\d+))?$"
-)
-_HERON_SUFFIX_RANK = {".dev": 0, "a": 1, "b": 2, "rc": 3, None: 4, ".post": 5}
-
-
-def _crane_char_rank(ch: str) -> int:
-    if ch == "~":
-        return -1
-    if ch == ".":
-        return 1000
-    if ch == "+":
-        return 1001
-    return ord(ch)
-
-
-def _crane_split_part(part: str) -> tuple[tuple[tuple[int, ...], int], ...]:
-    pairs: list[tuple[tuple[int, ...], int]] = []
-    i = 0
-    n = len(part)
-    while i < n:
-        nd: list[int] = []
-        while i < n and not ("0" <= part[i] <= "9"):
-            nd.append(_crane_char_rank(part[i]))
-            i += 1
-        nd.append(0)  # end-of-run sentinel: '~' (-1) < end (0) < letters < '.' < '+'
-        d_start = i
-        while i < n and ("0" <= part[i] <= "9"):
-            i += 1
-        num = int(part[d_start:i]) if i > d_start else 0
-        pairs.append((tuple(nd), num))
-    # Normalize trailing ((0,), 0) pairs for exact equivalence
-    while pairs and pairs[-1] == ((0,), 0):
-        pairs.pop()
-    return tuple(pairs)
-
-
-@total_ordering
-class _CranePartKey:
-    __slots__ = ("pairs",)
-
-    def __init__(self, pairs: tuple[tuple[tuple[int, ...], int], ...]) -> None:
-        self.pairs = pairs
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, _CranePartKey):
-            return NotImplemented
-        return self.pairs == other.pairs
-
-    def __hash__(self) -> int:
-        return hash(self.pairs)
-
-    def __lt__(self, other: object) -> bool:
-        if not isinstance(other, _CranePartKey):
-            return NotImplemented
-        a = self.pairs
-        b = other.pairs
-        la, lb = len(a), len(b)
-        m = la if la > lb else lb
-        zero = ((0,), 0)
-        for i in range(m):
-            pa = a[i] if i < la else zero
-            pb = b[i] if i < lb else zero
-            if pa != pb:
-                return pa < pb
-        return False
-
-
-def _fallback_ver_key(ecosystem: str, version: str) -> Any:
-    if ecosystem == "plain":
-        a, b, c = version.split(".")
-        return (int(a), int(b), int(c))
-    if ecosystem == "wren":
-        core = version.split("+", 1)[0]
-        if "-" in core:
-            main, pre = core.split("-", 1)
-            a, b, c = main.split(".")
-            pre_key = tuple(
-                (1, int(tok)) if tok.isdigit() else (0, tok) for tok in pre.split(".")
-            )
-            return (int(a), int(b), int(c), 0, pre_key)
-        a, b, c = core.split(".")
-        return (int(a), int(b), int(c), 1, ())
-    if ecosystem == "heron":
-        m = _HERON_RE.match(version)
-        if not m:
-            raise ValueError(f"invalid heron version: {version!r}")
-        epoch = int(m.group(1)) if m.group(1) is not None else 0
-        rel_nums = [int(x) for x in m.group(2).split(".")]
-        while len(rel_nums) < 5:
-            rel_nums.append(0)
-        suf_kind = m.group(3)
-        suf_num = int(m.group(4)) if m.group(4) is not None else 0
-        return (epoch, tuple(rel_nums), _HERON_SUFFIX_RANK[suf_kind], suf_num)
-    if ecosystem == "crane":
-        rest = version
-        if ":" in rest:
-            ep_str, rest = rest.split(":", 1)
-            epoch = int(ep_str)
-        else:
-            epoch = 0
-        if "-" in rest:
-            up, rev = rest.rsplit("-", 1)
-        else:
-            up, rev = rest, "0"
-        return (epoch, _CranePartKey(_crane_split_part(up)), _CranePartKey(_crane_split_part(rev)))
-    raise ValueError(f"unknown ecosystem: {ecosystem!r}")
-
-
 def _ver_key(ecosystem: str, version: str) -> Any:
-    if _versions_mod is not None:
-        return _versions_mod.key(ecosystem, version)
-    return _fallback_ver_key(ecosystem, version)
+    return versions.key(ecosystem, version)
 
 
 # ---------------------------------------------------------------------------
