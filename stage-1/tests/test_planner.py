@@ -588,6 +588,67 @@ class TestPlannerSpecInvariants(unittest.TestCase):
         verify_plan_invariants(10, 40, deps, rels, advs, exps, plan)
         self.assertLess(elapsed, 0.5, f"max-scale choose() took {elapsed:.3f}s (limit <0.5s)")
 
+    def test_all_windows_300x30_1000_slots_latency(self) -> None:
+        """Verify worst-case all-windows 300x30, 1000-slot choose() stays well under 0.3s."""
+        rng = random.Random(777)
+        pkgs = [f"pkg-{i:03d}" for i in range(100)]
+        rels = [{"package": p, "version": f"1.{v}.0", "day": 0} for p in pkgs for v in range(30)]
+        advs = []
+        for i in range(600):
+            p = pkgs[i % 100]
+            lo = rng.randint(0, 10)
+            hi = rng.randint(lo + 1, 29)
+            advs.append(
+                {
+                    "advisory_id": f"A-{i:04d}",
+                    "package": p,
+                    "ranges": [{"introduced": f"1.{lo}.0", "fixed": f"1.{hi}.0"}],
+                    "severity": rng.randint(10, 100),
+                    "likelihood": rng.randint(0, 1000),
+                    "published_day": 0,
+                    "exploited_day": 0 if rng.random() < 0.1 else None,
+                }
+            )
+        advs_by_pkg: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for a in advs:
+            advs_by_pkg[a["package"]].append(a)
+
+        deps = []
+        exps = []
+        for i in range(300):
+            inv = [{"package": p, "version": f"1.{rng.randint(0, 5)}.0"} for p in sorted(rng.sample(pkgs, 30))]
+            dep = {
+                "deployment_id": f"dep-{i:03d}",
+                "team_id": f"team-{i % 20}",
+                "criticality": rng.randint(1, 5),
+                "windows": [0, 1, 2, 3, 4, 5, 6],
+                "packages": inv,
+                "last_scan_day": 0,
+            }
+            deps.append(dep)
+            for item in inv:
+                for a in advs_by_pkg[item["package"]]:
+                    if ref_in_ranges(item["version"], a["ranges"]):
+                        exps.append(
+                            {
+                                "deployment_id": dep["deployment_id"],
+                                "advisory_id": a["advisory_id"],
+                                "package": item["package"],
+                                "version": item["version"],
+                                "opened_day": 0,
+                                "fix_by": ref_deadline(a["severity"]),
+                                "exploited": a["exploited_day"] is not None,
+                                "overdue": False,
+                            }
+                        )
+
+        t0 = time.perf_counter()
+        plan = planner.choose(10, 1000, deps, rels, advs, exps)
+        elapsed = time.perf_counter() - t0
+        verify_plan_invariants(10, 1000, deps, rels, advs, exps, plan)
+        self.assertEqual(len(plan), 1000)
+        self.assertLess(elapsed, 0.3, f"all-windows 300x30 1000-slot choose() took {elapsed:.3f}s (limit <0.3s)")
+
 
 if __name__ == "__main__":
     unittest.main()

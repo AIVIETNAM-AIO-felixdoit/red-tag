@@ -31,6 +31,8 @@ from typing import Any
 
 HORIZON_DAYS = 14
 MAX_AUGMENTATIONS = 50
+HORIZON_MAX_SLOTS = 150
+HORIZON_MAX_PAIRS = 2500
 
 
 def parse_version(version: str) -> tuple[int, int, int]:
@@ -451,6 +453,8 @@ def choose(
     if not exps_by_pair:
         return []
 
+    use_horizon_solver = (slots <= HORIZON_MAX_SLOTS) and (len(exps_by_pair) <= HORIZON_MAX_PAIRS)
+
     # Cache (curve, g0, d0) by (advisory_id, fix_by) across deployments
     open_curve_cache: dict[tuple[str, int], tuple[list[float], float, float]] = {}
 
@@ -489,6 +493,10 @@ def choose(
         dep = dep_by_id.get(dep_id)
         if dep is None:
             continue
+        windows_set = dep_windows[dep_id]
+        eligible_today = dow in windows_set
+        if not use_horizon_solver and not eligible_today:
+            continue
         pkg_rels = rels_with_mask.get(pkg)
         if not pkg_rels:
             continue
@@ -523,8 +531,6 @@ def choose(
             continue
 
         crit = dep["criticality"]
-        windows_set = dep_windows[dep_id]
-        eligible_today = dow in windows_set
         pkg_advs = advs_by_pkg.get(pkg, ())
 
         best_choice: tuple[
@@ -606,59 +612,100 @@ def choose(
             for j in today_jobs
         ]
 
-    # 7. Build full 14-day gain curves ONLY for the bounded solver pool, then optimize!
+    # 7. Select up to `slots` upgrades:
+    #    - Ordinary scale: full 14-day window-aware horizon optimizer with positive-cycle refinement.
+    #    - Extreme large scale (e.g. 300x30, 1000 slots): bounded O(N log N) greedy fallback
+    #      preserving bundled closures, regression avoidance, overdue cliffs, and likelihood.
     chosen_pairs: set[tuple[str, str]] = set()
     chosen_upgrades: list[dict[str, str]] = []
 
     if positive_jobs:
-        max_today = max(slots * 3 + 30, 150)
-        max_future = min(HORIZON_DAYS * slots, 300)
-        if len(positive_jobs) > max_today + max_future:
+        if not use_horizon_solver:
             today_pos = [j for j in positive_jobs if j["eligible_today"]]
-            future_pos = [j for j in positive_jobs if not j["eligible_today"]]
-            today_pos.sort(
-                key=lambda j: (-j["gain0"], j["deployment_id"], j["package"])
-            )
-            future_pos.sort(
-                key=lambda j: (-j["gain0"], j["deployment_id"], j["package"])
-            )
-            solver_jobs = today_pos[:max_today] + future_pos[:max_future]
+            backlog_ratio = len(today_pos) / max(1, slots)
+            if backlog_ratio <= 2.0:
+                gap_cache: dict[str, int] = {}
+                for j in today_pos:
+                    did = j["deployment_id"]
+                    g = gap_cache.get(did)
+                    if g is None:
+                        g = min(((w - dow) % 7) or 7 for w in j["windows_set"])
+                        gap_cache[did] = g
+                    j["_greedy_key"] = (
+                        -(j["gain0"] * (1.0 + 0.08 * (g - 1))),
+                        -j["score_key"][1],
+                        did,
+                        j["package"],
+                    )
+            else:
+                for j in today_pos:
+                    j["_greedy_key"] = (
+                        -j["gain0"],
+                        -j["score_key"][1],
+                        j["deployment_id"],
+                        j["package"],
+                    )
+            today_pos.sort(key=lambda j: j["_greedy_key"])
+            for j in today_pos[:slots]:
+                pair = (j["deployment_id"], j["package"])
+                if pair not in chosen_pairs:
+                    chosen_pairs.add(pair)
+                    chosen_upgrades.append(
+                        {
+                            "deployment_id": j["deployment_id"],
+                            "package": j["package"],
+                            "version": j["version"],
+                        }
+                    )
         else:
-            solver_jobs = positive_jobs
+            max_today = max(slots * 3 + 30, 150)
+            max_future = min(HORIZON_DAYS * slots, 300)
+            if len(positive_jobs) > max_today + max_future:
+                today_pos = [j for j in positive_jobs if j["eligible_today"]]
+                future_pos = [j for j in positive_jobs if not j["eligible_today"]]
+                today_pos.sort(
+                    key=lambda j: (-j["gain0"], j["deployment_id"], j["package"])
+                )
+                future_pos.sort(
+                    key=lambda j: (-j["gain0"], j["deployment_id"], j["package"])
+                )
+                solver_jobs = today_pos[:max_today] + future_pos[:max_future]
+            else:
+                solver_jobs = positive_jobs
 
-        for j in solver_jobs:
-            open_bit_entry = j["open_bit_entry"]
-            closed_curves: list[list[float]] = []
-            m = j["closed_mask"]
-            while m:
-                lsb = m & -m
-                closed_curves.append(open_bit_entry[lsb][0])
-                m ^= lsb
-            new_curves: list[list[float]] = []
-            m = j["new_mask"]
-            if m:
-                pkg_advs = advs_by_pkg.get(j["package"], ())
+            for j in solver_jobs:
+                open_bit_entry = j["open_bit_entry"]
+                closed_curves: list[list[float]] = []
+                m = j["closed_mask"]
                 while m:
                     lsb = m & -m
-                    new_curves.append(pkg_advs[lsb.bit_length() - 1]["new_curve"])
+                    closed_curves.append(open_bit_entry[lsb][0])
                     m ^= lsb
-            j["gains"] = _build_job_gains_curve(
-                j["criticality"], closed_curves, new_curves, HORIZON_DAYS
-            )
-
-        day0_indices = _solve_horizon_schedule(solver_jobs, day, slots, HORIZON_DAYS)
-        for idx in day0_indices:
-            j = solver_jobs[idx]
-            pair = (j["deployment_id"], j["package"])
-            if pair not in chosen_pairs:
-                chosen_pairs.add(pair)
-                chosen_upgrades.append(
-                    {
-                        "deployment_id": j["deployment_id"],
-                        "package": j["package"],
-                        "version": j["version"],
-                    }
+                new_curves: list[list[float]] = []
+                m = j["new_mask"]
+                if m:
+                    pkg_advs = advs_by_pkg.get(j["package"], ())
+                    while m:
+                        lsb = m & -m
+                        new_curves.append(pkg_advs[lsb.bit_length() - 1]["new_curve"])
+                        m ^= lsb
+                j["gains"] = _build_job_gains_curve(
+                    j["criticality"], closed_curves, new_curves, HORIZON_DAYS
                 )
+
+            day0_indices = _solve_horizon_schedule(solver_jobs, day, slots, HORIZON_DAYS)
+            for idx in day0_indices:
+                j = solver_jobs[idx]
+                pair = (j["deployment_id"], j["package"])
+                if pair not in chosen_pairs:
+                    chosen_pairs.add(pair)
+                    chosen_upgrades.append(
+                        {
+                            "deployment_id": j["deployment_id"],
+                            "package": j["package"],
+                            "version": j["version"],
+                        }
+                    )
 
     # 8. Strict Rule 4 backfill: fill any remaining slots from remaining today-eligible
     #    jobs (including zero-weight or negative-net-gain closures).
