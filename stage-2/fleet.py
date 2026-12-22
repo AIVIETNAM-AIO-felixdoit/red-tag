@@ -139,12 +139,14 @@ class Fleet:
         if not self.due[fix_by]:
             del self.due[fix_by], self.risk_by_due[fix_by]
 
-    def update_exposure(self, did, aid, exposed):
+    def update_exposure(self, did, aid, exposed, dates=None):
         key = did, aid
         if exposed == (key in self.opened):
             return
         if exposed:
-            self.opened[key] = self.day, deadline(self.day, self.advisories[aid]["severity"])
+            opened = self.day if dates is None else dates[aid]
+            require(type(opened) is int and self.advisories[aid]["published_day"] <= opened <= self.day)
+            self.opened[key] = opened, deadline(opened, self.advisories[aid]["severity"])
             self.open_ids[did].add(aid)
             self.account(did, aid, 1)
         else:
@@ -234,7 +236,7 @@ class Fleet:
         return [dict(deployment_id=did, ecosystem=g[0][0], package=g[0][1], version=g[1])
                 for g in selected for did in groups[g]]
 
-    def perform(self, action, target, body, recorded=None, caller="ops"):
+    def perform(self, action, target, body, recorded=None, caller="ops", dates=None):
         """Finish all state checks before applying a successful event."""
         day = body["day"]
         require(day >= self.day, 409, "stale_time")
@@ -304,20 +306,25 @@ class Fleet:
         elif action == "scans":
             dep = self.deployments[target]
             old = self.inventory[target]
-            new = {identity(p): p["version"] for p in body["packages"]}
-            require(all((name, version(name[0], v)) in self.releases for name, v in new.items()),
-                    409, "unknown_release")
+            packages = body["packages"]
+            new = {}
+            for p in packages:
+                name = identity(p)
+                v = p["version"]
+                if old.get(name) != v:
+                    require(version(name[0], v) in self.versions.get(name, ()), 409, "unknown_release")
+                new[name] = v
             self.day = day
             for name in old.keys() | new.keys():
                 if old.get(name) != new.get(name):
                     before = self.affected(name, old.get(name))
                     after = self.affected(name, new.get(name))
                     for aid in before ^ after:
-                        self.update_exposure(target, aid, aid in after)
+                        self.update_exposure(target, aid, aid in after, dates)
             self.inventory[target] = new
-            dep.update(last_scan_day=day, packages=[
-                dict(ecosystem=eco, package=pkg, version=new[eco, pkg]) for eco, pkg in sorted(new)
-            ])
+            dep.update(last_scan_day=day, packages=sorted(
+                (p if "ecosystem" in p else dict(p, ecosystem="plain") for p in packages),
+                key=identity))
             result = 200, {"deployment": dep}
         else:
             require(action == "plans")
