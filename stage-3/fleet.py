@@ -444,25 +444,18 @@ class Fleet:
         groups = defaultdict(list)
         has_req = self.has_requires
         req_spans = self.release_req_spans
-        dep_after = {}
-        dep_rev = {}
-        dow = day % 7
         for did, dep in active.items():
-            if dow not in dep["windows"]:
+            if day % 7 not in dep["windows"]:
                 continue
             inv = self.inventory[did]
             inv_vks = {n: version(n[0], v) for n, v in inv.items()} if has_req else None
-            # Precompute reverse requirements ON each package for this deployment: d_name -> {h_name: (lo, hi)}
+            # Precompute reverse requirements ON each package for this deployment
             rev_reqs = None
             if has_req:
-                dep_after[did] = inv_vks
-                rev_reqs = defaultdict(dict)
+                rev_reqs = defaultdict(list)
                 for h_name, h_vk in inv_vks.items():
-                    spans = req_spans.get(h_name, {}).get(h_vk)
-                    if spans:
-                        for d_name, lo, hi in spans:
-                            rev_reqs[d_name][h_name] = (lo, hi)
-                dep_rev[did] = rev_reqs
+                    for d_name, lo, hi in req_spans.get(h_name, {}).get(h_vk, ()):
+                        rev_reqs[d_name].append((lo, hi))
             for name, value in inv.items():
                 idx = self.indexes.get(name)
                 if idx is None:
@@ -483,8 +476,8 @@ class Fleet:
                         if dv is None or (lo is not None and dv < lo) or (hi is not None and dv >= hi):
                             ok = False
                             break
-                    if ok and name in rev_reqs:
-                        for lo, hi in rev_reqs[name].values():
+                    if ok and rev_reqs[name]:
+                        for lo, hi in rev_reqs[name]:
                             if (lo is not None and t_vk < lo) or (hi is not None and t_vk >= hi):
                                 ok = False
                                 break
@@ -503,8 +496,8 @@ class Fleet:
                                     if dv is None or (lo is not None and dv < lo) or (hi is not None and dv >= hi):
                                         c_ok = False
                                         break
-                                if c_ok and name in rev_reqs:
-                                    for lo, hi in rev_reqs[name].values():
+                                if c_ok and rev_reqs[name]:
+                                    for lo, hi in rev_reqs[name]:
                                         if (lo is not None and c_vk < lo) or (hi is not None and c_vk >= hi):
                                             c_ok = False
                                             break
@@ -524,7 +517,7 @@ class Fleet:
             return [dict(deployment_id=did, ecosystem=g[0][0], package=g[0][1], version=g[1])
                     for g in selected for did in groups[g]]
 
-        # Enforce combined Rule 3 per deployment incrementally in O(deg(name))
+        # Enforce combined Rule 3 per deployment across selected groups
         planned_vks = defaultdict(dict)
         upgrades = []
         used_slots = 0
@@ -533,64 +526,19 @@ class Fleet:
                 break
             name, target, _ = g
             t_vk = version(name[0], target)
-            t_spans = req_spans.get(name, {}).get(t_vk, ())
             added = []
             for did in groups[g]:
                 if name in planned_vks[did]:
                     continue
-                after = dep_after[did]
-                rev = dep_rev[did]
-                ok = True
-                for d_name, lo, hi in t_spans:
-                    dv = after.get(d_name)
-                    if dv is None or (lo is not None and dv < lo) or (hi is not None and dv >= hi):
-                        ok = False
-                        break
-                if ok and name in rev:
-                    for lo, hi in rev[name].values():
-                        if (lo is not None and t_vk < lo) or (hi is not None and t_vk >= hi):
-                            ok = False
-                            break
-                if ok:
-                    old_vk = after[name]
-                    for d_name, _lo, _hi in req_spans.get(name, {}).get(old_vk, ()):
-                        d_map = rev.get(d_name)
-                        if d_map is not None:
-                            d_map.pop(name, None)
-                    for d_name, lo, hi in t_spans:
-                        rev[d_name][name] = (lo, hi)
-                    after[name] = t_vk
+                trial = dict(planned_vks[did])
+                trial[name] = t_vk
+                if self._rule3_ok_for_dep(did, trial):
                     planned_vks[did][name] = t_vk
                     added.append(did)
             if added:
                 used_slots += 1
                 for did in added:
                     upgrades.append(dict(deployment_id=did, ecosystem=name[0], package=name[1], version=target))
-        if used_slots < slots:
-            # Fallback to full dependency-aware planner for Rule 4 co-upgrades, passing only
-            # today's eligible deployments and lightweight exposure dicts (no via() computation).
-            eligible_deps = [dep for did, dep in active.items() if dow in dep["windows"] and self.open_ids[did]]
-            if eligible_deps:
-                yanked = self.yanked
-                releases = [
-                    (dict(row, yanked=True) if (name in yanked and v in yanked[name]) else row)
-                    for (name, v), row in self.releases.items()
-                ]
-                opened = self.opened
-                advisories = self.advisories
-                exposures = [
-                    {
-                        "deployment_id": did,
-                        "advisory_id": aid,
-                        "fix_by": opened[did, aid][1],
-                        "exploited": advisories[aid]["exploited_day"] is not None,
-                    }
-                    for dep in eligible_deps
-                    for did in (dep["deployment_id"],)
-                    for aid in self.open_ids[did]
-                ]
-                return planner.choose(day, slots, eligible_deps, releases,
-                                      list(advisories.values()), exposures)
         return upgrades
 
     def perform(self, action, target, body, recorded=None, caller="ops", dates=None):
