@@ -4,35 +4,81 @@ Implements `choose(day, slots, deployments, releases, advisories, exposures)` us
 only the Python standard library.
 
 Design:
-1. Pre-parses versions and advisory ranges into per-package bitmasks for fast
-   exact membership checks and equivalence-class deduplication of candidate
-   target releases.
-2. Evaluates each (deployment, package) with open exposure(s) using precomputed
-   scalar horizon totals (unit_gain0, unit_day0) across distinct (closed_mask,
-   new_mask) release outcomes:
-   - credits closing currently open exposures (preserving exact fix_by cliffs),
-   - accounts for exposures that remain open or are newly opened at the target
-     version (with new fix_by = day + deadline(severity)),
-   - models expected future exploitation using advisory likelihood (per mille),
-   - breaks ties toward fewer residual exposures and newer safe releases.
-3. Builds full 14-day gain curves only for the bounded top candidate pool and
-   solves a multi-day (H = 14) window-aware slot assignment using greedy
-   initialization followed by exact positive-cycle improvements on the
-   (H + 2)-node residual graph (days 0..H-1, unscheduled, and capacity HUB).
+1. Per-package 1D interval sweep over sorted releases:
+   - Each advisory's ranges are mapped via binary search onto sorted release
+     indices and merged into disjoint intervals.
+   - A single linear difference-array sweep per package computes exact per-release
+     advisory counts and new-exposure costs in O(A * R_ranges * log R + R), plus
+     `max_clean_idx[pkg]` (newest release outside every known advisory).
+2. Single-pass exposure scoring with exact closed-form 16-bucket horizon weights:
+   - When `max_clean_idx[pkg] > cur_idx`, the newest clean release is provably
+     optimal (closes 100% of open exposures, opens 0 new exposures) in O(1).
+   - Otherwise, a cached 1D difference-array sweep over releases `> cur_idx`
+     finds the exact optimal target version across all advisories in O(E_pair + R).
+3. Multi-day window-aware slot selection:
+   - Ordinary scale (`slots <= 150` and `len(exposures) <= 8000`): solves a
+     14-day window-aware assignment with greedy initialization + exact
+     positive-cycle refinement on the (H + 2)-node residual graph.
+   - Extreme scale (e.g. 180,000 exposures or 1,000 slots): bounded O(N log N)
+     gap-aware greedy selection preserving bundled closures, regression
+     avoidance, overdue cliffs, and exploitation likelihood.
 4. Enforces Stage 1 §1 Rules 3 and 4 strictly (including zero-weight or
    negative-net-gain fillable closures if slots remain).
 """
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from typing import Any
 
 
 HORIZON_DAYS = 14
+TAIL_DAYS = 7
 MAX_AUGMENTATIONS = 50
 HORIZON_MAX_SLOTS = 150
-HORIZON_MAX_PAIRS = 2500
+HORIZON_MAX_EXPOSURES = 8000
+
+
+def _precompute_bucket_tables() -> tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]:
+    """Precompute exact horizon+tail unit-severity multipliers for overdue buckets.
+
+    Bucket index `b_idx` in 0..HORIZON_DAYS+1 corresponds to `b = b_idx - 1`
+    where `b = clamp(fix_by - plan_day, -1, HORIZON_DAYS)`:
+      - b = -1 (b_idx = 0): already overdue on plan_day (eval_day > fix_by for all k >= 0)
+      - b = 0..H-1 (b_idx = 1..H): becomes overdue starting at k = b + 1
+      - b = H (b_idx = H + 1): never overdue during k = 0..H-1
+    """
+    const_g0: list[float] = []
+    p_g0: list[float] = []
+    exp_g0: list[float] = []
+    for b_idx in range(HORIZON_DAYS + 2):
+        b = b_idx - 1
+        c_sum = 0.0
+        p_sum = 0.0
+        e_sum = 0.0
+        last_c = 0.0
+        last_p = 0.0
+        last_e = 0.0
+        for k in range(HORIZON_DAYS):
+            ov = 5.0 if k > b else 1.0
+            c_k = ov
+            p_k = ov * (9.0 * k / 60.0)
+            e_k = ov * 10.0
+            c_sum += c_k
+            p_sum += p_k
+            e_sum += e_k
+            last_c = c_k
+            last_p = p_k
+            last_e = e_k
+        const_g0.append(c_sum + TAIL_DAYS * last_c)
+        p_g0.append(p_sum + TAIL_DAYS * last_p)
+        exp_g0.append(e_sum + TAIL_DAYS * last_e)
+    return tuple(const_g0), tuple(p_g0), tuple(exp_g0)
+
+
+_CONST_G0, _P_G0, _EXP_G0 = _precompute_bucket_tables()
+_MAX_BUCKET = HORIZON_DAYS + 1
 
 
 def parse_version(version: str) -> tuple[int, int, int]:
@@ -65,43 +111,28 @@ def version_in_range(
     return True
 
 
-def _unit_curve_and_scalars(
+def _unit_curve(
     severity: int,
-    exploited_day: int | None,
+    is_exploited: bool,
     likelihood: int,
-    fix_by: int,
-    plan_day: int,
-    horizon: int,
-) -> tuple[list[float], float, float]:
-    """Return (unit_curve, unit_gain0, unit_day0) per unit criticality.
-
-    unit_curve[k] is expected daily weight per unit criticality on `plan_day + k`.
-    unit_gain0 = sum(unit_curve) + 7.0 * unit_curve[-1] (matches full horizon+tail).
-    unit_day0  = unit_curve[0] (exact deterministic §11 unit weight on `plan_day`).
-    """
+    b_idx: int,
+) -> list[float]:
+    """Return expected daily weight per unit criticality for k = 0..HORIZON_DAYS-1."""
     if severity == 0:
-        return ([0.0] * horizon, 0.0, 0.0)
-    curve = [0.0] * horizon
-    p = likelihood / 1000.0
-    is_exp = exploited_day is not None and exploited_day <= plan_day
-    total = 0.0
-    for k in range(horizon):
-        eval_day = plan_day + k
-        ov = 5.0 if eval_day > fix_by else 1.0
-        if is_exp or (exploited_day is not None and exploited_day <= eval_day):
-            em = 10.0
-        elif k == 0:
-            em = 1.0
-        else:
-            p_exp = p * (k / 60.0)
-            if p_exp > p:
-                p_exp = p
-            em = 1.0 + 9.0 * p_exp
-        val = severity * ov * em
-        curve[k] = val
-        total += val
-    gain0 = total + 7.0 * curve[horizon - 1]
-    return (curve, gain0, curve[0])
+        return [0.0] * HORIZON_DAYS
+    b = b_idx - 1
+    curve = [0.0] * HORIZON_DAYS
+    if is_exploited:
+        s10 = severity * 10.0
+        for k in range(HORIZON_DAYS):
+            curve[k] = s10 * (5.0 if k > b else 1.0)
+    else:
+        p9_60 = (likelihood / 1000.0) * (9.0 / 60.0)
+        sev_f = float(severity)
+        for k in range(HORIZON_DAYS):
+            ov = 5.0 if k > b else 1.0
+            curve[k] = sev_f * ov * (1.0 + p9_60 * k)
+    return curve
 
 
 def _build_job_gains_curve(
@@ -110,7 +141,7 @@ def _build_job_gains_curve(
     new_curves: list[list[float]],
     horizon: int,
 ) -> list[float]:
-    """Compute cumulative gain[k] = net loss saved over [day+k, day+horizon+7)
+    """Compute cumulative gain[k] = net loss saved over [day+k, day+horizon+TAIL_DAYS)
     if upgraded on day `day + k`, for k = 0..horizon-1.
     """
     daily_net = [0.0] * horizon
@@ -133,7 +164,7 @@ def _build_job_gains_curve(
 
     tail_daily = daily_net[horizon - 1]
     if tail_daily != 0.0:
-        tail_bonus = tail_daily * 7.0
+        tail_bonus = tail_daily * TAIL_DAYS
         for k in range(horizon):
             gains[k] += tail_bonus
 
@@ -354,26 +385,41 @@ def choose(
         return []
 
     dow = day % 7
+    use_horizon_solver = (slots <= HORIZON_MAX_SLOTS) and (len(exposures) <= HORIZON_MAX_EXPOSURES)
 
-    # 1. Index deployments and current package inventories (parse each version once)
+    # 1. Index deployments & inventories (cache parsed versions)
     ver_cache: dict[str, tuple[int, int, int]] = {}
 
     def _pver(v_str: str) -> tuple[int, int, int]:
         vt = ver_cache.get(v_str)
         if vt is None:
-            vt = parse_version(v_str)
+            a, b, c = v_str.split(".")
+            vt = (int(a), int(b), int(c))
             ver_cache[v_str] = vt
         return vt
 
-    dep_by_id: dict[str, dict[str, Any]] = {}
+    dep_crit: dict[str, int] = {}
     dep_windows: dict[str, set[int]] = {}
+    today_dep_ids: set[str] = set()
+    active_dep_ids: set[str] = set()
     dep_pkg_ver: dict[tuple[str, str], tuple[int, int, int]] = {}
+
     for dep in deployments:
-        dep_id = dep["deployment_id"]
-        dep_by_id[dep_id] = dep
-        dep_windows[dep_id] = set(dep["windows"])
+        did = dep["deployment_id"]
+        wins = set(dep["windows"])
+        in_today = dow in wins
+        if in_today:
+            today_dep_ids.add(did)
+        if not use_horizon_solver and not in_today:
+            continue
+        active_dep_ids.add(did)
+        dep_crit[did] = dep["criticality"]
+        dep_windows[did] = wins
         for pkg_entry in dep.get("packages", ()):
-            dep_pkg_ver[(dep_id, pkg_entry["package"])] = _pver(pkg_entry["version"])
+            dep_pkg_ver[(did, pkg_entry["package"])] = _pver(pkg_entry["version"])
+
+    if not today_dep_ids:
+        return []
 
     # 2. Index releases per package sorted ascending by parsed version
     rels_by_pkg: dict[str, list[tuple[tuple[int, int, int], str]]] = defaultdict(list)
@@ -386,214 +432,430 @@ def choose(
             continue
         seen_rel.add(key)
         rels_by_pkg[pkg].append((_pver(v_str), v_str))
-    for pkg_list in rels_by_pkg.values():
-        pkg_list.sort(key=lambda item: item[0])
 
-    # 3. Index advisories per package with bit indices and precomputed new-exposure curves/scalars
-    adv_by_id: dict[str, dict[str, Any]] = {}
-    advs_by_pkg: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    pkg_ver_tuples: dict[str, list[tuple[int, int, int]]] = {}
+    pkg_ver_strs: dict[str, list[str]] = {}
+    for pkg, items in rels_by_pkg.items():
+        items.sort(key=lambda x: x[0])
+        pkg_ver_tuples[pkg] = [x[0] for x in items]
+        pkg_ver_strs[pkg] = [x[1] for x in items]
+
+    # 3. Precompute per-advisory metadata, merged release-index slices, fast 16-bucket
+    #    scalar lookup tables, and per-package 1D difference-array coverage.
+    adv_info: dict[str, tuple[int, str, int, int, bool, float, float, int, list[tuple[int, int]]]] = {}
+    adv_fast_tbl: dict[str, tuple[int, bool, tuple[float, ...], tuple[float, ...]]] = {}
+    adv_list: list[tuple[int, str, int, int, bool, float, float, int, list[tuple[int, int]]]] = []
+    pkg_adv_indices: dict[str, list[int]] = defaultdict(list)
+
+    # Temporary difference arrays per package
+    pkg_diff_cnt: dict[str, list[int]] = {}
+    pkg_diff_g0: dict[str, list[float]] = {}
+    pkg_diff_d0: dict[str, list[float]] = {}
+
+    const_g0 = _CONST_G0
+    p_g0 = _P_G0
+    exp_g0 = _EXP_G0
+    num_buckets = HORIZON_DAYS + 2
+
     for adv in advisories:
         pkg = adv["package"]
-        pkg_advs = advs_by_pkg[pkg]
-        bit = 1 << len(pkg_advs)
-        parsed_ranges = [
-            (
-                _pver(r["introduced"]) if r.get("introduced") is not None else None,
-                _pver(r["fixed"]) if r.get("fixed") is not None else None,
-            )
-            for r in adv["ranges"]
-        ]
+        vts = pkg_ver_tuples.get(pkg)
+        if not vts:
+            continue
+        r_len = len(vts)
         sev = adv["severity"]
         lik = adv["likelihood"]
         exp_day = adv.get("exploited_day")
-        new_fix_by = day + deadline_offset(sev)
-        new_curve, new_g0, new_d0 = _unit_curve_and_scalars(
-            sev, exp_day, lik, new_fix_by, day, HORIZON_DAYS
-        )
-        adv_rec = {
-            "advisory_id": adv["advisory_id"],
-            "package": pkg,
-            "bit": bit,
-            "severity": sev,
-            "likelihood": lik,
-            "exploited_day": exp_day,
-            "parsed_ranges": parsed_ranges,
-            "new_curve": new_curve,
-            "new_g0": new_g0,
-            "new_d0": new_d0,
-        }
-        pkg_advs.append(adv_rec)
-        adv_by_id[adv["advisory_id"]] = adv_rec
+        is_exp = exp_day is not None and exp_day <= day
 
-    # 4. Precompute affected advisory bitmask for every released (package, version)
-    rels_with_mask: dict[str, list[tuple[tuple[int, int, int], str, int]]] = {}
-    for pkg, pkg_rels in rels_by_pkg.items():
-        pkg_advs = advs_by_pkg.get(pkg)
-        if not pkg_advs:
-            rels_with_mask[pkg] = [(vt, vs, 0) for vt, vs in pkg_rels]
+        # Precompute exact 16-bucket (g0, d0) tuples for O(1) lookup in exposure loop
+        if sev == 0:
+            g0_tbl = (0.0,) * num_buckets
+            d0_tbl = (0.0,) * num_buckets
+        elif is_exp:
+            g0_tbl = tuple(sev * exp_g0[bi] for bi in range(num_buckets))
+            d0_tbl = (sev * 50.0,) + (sev * 10.0,) * (num_buckets - 1)
         else:
-            masked_list: list[tuple[tuple[int, int, int], str, int]] = []
-            for vt, vs in pkg_rels:
-                mask = 0
-                for adv_rec in pkg_advs:
-                    for intro, fixed in adv_rec["parsed_ranges"]:
-                        if version_in_range(vt, intro, fixed):
-                            mask |= adv_rec["bit"]
-                            break
-                masked_list.append((vt, vs, mask))
-            rels_with_mask[pkg] = masked_list
+            p = lik / 1000.0
+            g0_tbl = tuple(sev * (const_g0[bi] + p_g0[bi] * p) for bi in range(num_buckets))
+            d0_tbl = (sev * 5.0,) + (float(sev),) * (num_buckets - 1)
 
-    # 5. Group open exposures by (deployment_id, package)
-    exps_by_pair: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    for exp in exposures:
-        pair = (exp["deployment_id"], exp["package"])
-        if pair in dep_pkg_ver and exp["advisory_id"] in adv_by_id:
-            exps_by_pair[pair].append(exp)
+        # New exposure if opened on `day` has fix_by = day + deadline(sev) -> b = deadline(sev)
+        off = deadline_offset(sev)
+        new_b_idx = (off + 1) if off < HORIZON_DAYS else _MAX_BUCKET
+        new_g0 = g0_tbl[new_b_idx]
+        new_d0 = d0_tbl[new_b_idx]
 
-    if not exps_by_pair:
+        # Map each range to [lo_idx, hi_idx) via binary search and merge overlaps
+        raw_slices: list[tuple[int, int]] = []
+        for rng in adv["ranges"]:
+            lo_str = rng.get("introduced")
+            hi_str = rng.get("fixed")
+            lo_i = 0 if lo_str is None else bisect_left(vts, _pver(lo_str))
+            hi_i = r_len if hi_str is None else bisect_left(vts, _pver(hi_str))
+            if lo_i < hi_i:
+                raw_slices.append((lo_i, hi_i))
+
+        if len(raw_slices) > 1:
+            raw_slices.sort()
+            merged: list[tuple[int, int]] = []
+            for lo_i, hi_i in raw_slices:
+                if merged and lo_i <= merged[-1][1]:
+                    if hi_i > merged[-1][1]:
+                        merged[-1] = (merged[-1][0], hi_i)
+                else:
+                    merged.append((lo_i, hi_i))
+        else:
+            merged = raw_slices
+
+        adv_idx = len(adv_list)
+        rec = (adv_idx, pkg, sev, lik, is_exp, new_g0, new_d0, new_b_idx, merged)
+        adv_list.append(rec)
+        aid = adv["advisory_id"]
+        adv_info[aid] = rec
+        adv_fast_tbl[aid] = (adv_idx, is_exp, g0_tbl, d0_tbl)
+        pkg_adv_indices[pkg].append(adv_idx)
+
+        if merged:
+            dc = pkg_diff_cnt.get(pkg)
+            if dc is None:
+                dc = [0] * (r_len + 1)
+                dg = [0.0] * (r_len + 1)
+                dd = [0.0] * (r_len + 1)
+                pkg_diff_cnt[pkg] = dc
+                pkg_diff_g0[pkg] = dg
+                pkg_diff_d0[pkg] = dd
+            else:
+                dg = pkg_diff_g0[pkg]
+                dd = pkg_diff_d0[pkg]
+            for lo_i, hi_i in merged:
+                dc[lo_i] += 1
+                dc[hi_i] -= 1
+                if new_g0 != 0.0:
+                    dg[lo_i] += new_g0
+                    dg[hi_i] -= new_g0
+                if new_d0 != 0.0:
+                    dd[lo_i] += new_d0
+                    dd[hi_i] -= new_d0
+
+    # Prefix-sum per package -> ALL_ADV_CNT, ALL_ADV_NEW_G0, ALL_ADV_NEW_D0, max_clean_idx
+    pkg_all_cnt: dict[str, list[int]] = {}
+    pkg_all_g0: dict[str, list[float]] = {}
+    pkg_all_d0: dict[str, list[float]] = {}
+    pkg_max_clean: dict[str, int] = {}
+
+    for pkg, vts in pkg_ver_tuples.items():
+        r_len = len(vts)
+        dc = pkg_diff_cnt.get(pkg)
+        if dc is None:
+            pkg_max_clean[pkg] = r_len - 1
+            pkg_all_cnt[pkg] = [0] * r_len
+            pkg_all_g0[pkg] = [0.0] * r_len
+            pkg_all_d0[pkg] = [0.0] * r_len
+        else:
+            dg = pkg_diff_g0[pkg]
+            dd = pkg_diff_d0[pkg]
+            cnt_arr = [0] * r_len
+            g0_arr = [0.0] * r_len
+            d0_arr = [0.0] * r_len
+            c_acc = 0
+            g_acc = 0.0
+            d_acc = 0.0
+            max_clean = -1
+            for i in range(r_len):
+                c_acc += dc[i]
+                g_acc += dg[i]
+                d_acc += dd[i]
+                cnt_arr[i] = c_acc
+                g0_arr[i] = g_acc
+                d0_arr[i] = d_acc
+                if c_acc == 0:
+                    max_clean = i
+            pkg_all_cnt[pkg] = cnt_arr
+            pkg_all_g0[pkg] = g0_arr
+            pkg_all_d0[pkg] = d0_arr
+            pkg_max_clean[pkg] = max_clean
+
+    # 4. Precompute per-deployment lookup tables for clean fast-path accumulators
+    #    and unclean pairs, avoiding per-exposure tuple allocations & dict rehashing.
+    #    dep_clean_acc[did][pkg] = [target_idx, g0_sum, d0_sum, count]
+    #    dep_unclean_acc[did][pkg] = (nxt_idx, list_of_records)
+    dep_clean_acc: dict[str, dict[str, list[Any]]] = {}
+    dep_unclean_acc: dict[str, dict[str, tuple[int, list[tuple[int, int, bool, float, float]]]]] = {}
+    clean_exps_for_horizon: dict[tuple[str, str], list[tuple[int, int, bool]]] = defaultdict(list)
+    has_any_upgradeable = False
+
+    for (did, pkg), cur_vt in dep_pkg_ver.items():
+        vts = pkg_ver_tuples.get(pkg)
+        if not vts:
+            continue
+        nxt = bisect_right(vts, cur_vt)
+        if nxt >= len(vts):
+            continue
+        has_any_upgradeable = True
+        mc = pkg_max_clean[pkg]
+        if mc >= nxt:
+            dmap = dep_clean_acc.get(did)
+            if dmap is None:
+                dmap = {}
+                dep_clean_acc[did] = dmap
+            dmap[pkg] = [mc, 0.0, 0.0, 0]
+        else:
+            umap = dep_unclean_acc.get(did)
+            if umap is None:
+                umap = {}
+                dep_unclean_acc[did] = umap
+            umap[pkg] = (nxt, [])
+
+    if not has_any_upgradeable:
         return []
 
-    use_horizon_solver = (slots <= HORIZON_MAX_SLOTS) and (len(exps_by_pair) <= HORIZON_MAX_PAIRS)
+    # 5. SINGLE ultra-tight pass over `exposures` with O(1) precomputed bucket lookup!
+    max_b = _MAX_BUCKET
+    h_days = HORIZON_DAYS
+    fast_get = adv_fast_tbl.get
+    clean_dep_get = dep_clean_acc.get
+    unclean_dep_get = dep_unclean_acc.get
 
-    # Cache (curve, g0, d0) by (advisory_id, fix_by) across deployments
-    open_curve_cache: dict[tuple[str, int], tuple[list[float], float, float]] = {}
+    if not use_horizon_solver and not dep_unclean_acc:
+        # Ultra-fast specialized loop for large-scale clean-fixable fleets (zero extra branches)
+        for exp in exposures:
+            dmap = clean_dep_get(exp["deployment_id"])
+            if dmap is None:
+                continue
+            acc = dmap.get(exp["package"])
+            if acc is None:
+                continue
+            ft = fast_get(exp["advisory_id"])
+            if ft is None:
+                continue
+            diff = exp["fix_by"] - day
+            if diff < 0:
+                b_idx = 0
+            elif diff >= h_days:
+                b_idx = max_b
+            else:
+                b_idx = diff + 1
+            if not ft[1] and exp.get("exploited"):
+                sev = adv_list[ft[0]][2]
+                acc[1] += sev * exp_g0[b_idx]
+                acc[2] += sev * (50.0 if b_idx == 0 else 10.0)
+            else:
+                acc[1] += ft[2][b_idx]
+                acc[2] += ft[3][b_idx]
+            acc[3] += 1
+    else:
+        for exp in exposures:
+            did = exp["deployment_id"]
+            dmap = clean_dep_get(did)
+            acc = dmap.get(exp["package"]) if dmap is not None else None
+            if acc is not None:
+                ft = fast_get(exp["advisory_id"])
+                if ft is None:
+                    continue
+                diff = exp["fix_by"] - day
+                if diff < 0:
+                    b_idx = 0
+                elif diff >= h_days:
+                    b_idx = max_b
+                else:
+                    b_idx = diff + 1
+                adv_idx, is_exp, g0_tbl, d0_tbl = ft
+                if not is_exp and exp.get("exploited"):
+                    sev = adv_list[adv_idx][2]
+                    acc[1] += sev * exp_g0[b_idx]
+                    acc[2] += sev * (50.0 if b_idx == 0 else 10.0)
+                    eff_exp = True
+                else:
+                    acc[1] += g0_tbl[b_idx]
+                    acc[2] += d0_tbl[b_idx]
+                    eff_exp = is_exp
+                acc[3] += 1
+                if use_horizon_solver:
+                    clean_exps_for_horizon[(did, exp["package"])].append((adv_idx, b_idx, eff_exp))
+            else:
+                umap = unclean_dep_get(did)
+                if umap is None:
+                    continue
+                uentry = umap.get(exp["package"])
+                if uentry is None:
+                    continue
+                ft = fast_get(exp["advisory_id"])
+                if ft is None:
+                    continue
+                diff = exp["fix_by"] - day
+                if diff < 0:
+                    b_idx = 0
+                elif diff >= h_days:
+                    b_idx = max_b
+                else:
+                    b_idx = diff + 1
+                adv_idx, is_exp, g0_tbl, d0_tbl = ft
+                if not is_exp and exp.get("exploited"):
+                    sev = adv_list[adv_idx][2]
+                    g0 = sev * exp_g0[b_idx]
+                    d0 = sev * (50.0 if b_idx == 0 else 10.0)
+                    eff_exp = True
+                else:
+                    g0 = g0_tbl[b_idx]
+                    d0 = d0_tbl[b_idx]
+                    eff_exp = is_exp
+                uentry[1].append((adv_idx, b_idx, eff_exp, g0, d0))
 
-    def _get_open_entry(
-        adv_rec: dict[str, Any], fix_by: int, exp_flag: bool
-    ) -> tuple[list[float], float, float]:
-        exp_day = adv_rec["exploited_day"]
-        if exp_day is None and exp_flag:
-            exp_day = day
-        ck = (adv_rec["advisory_id"], fix_by)
-        if exp_day == adv_rec["exploited_day"]:
-            cached = open_curve_cache.get(ck)
-            if cached is not None:
-                return cached
-        entry = _unit_curve_and_scalars(
-            adv_rec["severity"],
-            exp_day,
-            adv_rec["likelihood"],
-            fix_by,
-            day,
-            HORIZON_DAYS,
-        )
-        if exp_day == adv_rec["exploited_day"]:
-            open_curve_cache[ck] = entry
-        return entry
-
-    # 6. Select best target version per (deployment_id, package) using O(1) scalar math!
+    # 6. Construct candidate jobs from clean fast-path pairs and cached 1D-sweep unclean pairs
     today_jobs: list[dict[str, Any]] = []
     positive_jobs: list[dict[str, Any]] = []
-    outcome_cache: dict[
-        tuple[str, tuple[int, int, int], int],
-        dict[tuple[int, int], tuple[tuple[int, int, int], str]],
+
+    # 6a. Clean fast-path pairs (O(1) per pair!)
+    for did, dmap in dep_clean_acc.items():
+        crit = dep_crit[did]
+        eligible_today = did in today_dep_ids
+        wins = dep_windows[did]
+        for pkg, acc in dmap.items():
+            cnt = acc[3]
+            if cnt == 0:
+                continue
+            target_idx = acc[0]
+            net_g0 = crit * acc[1]
+            net_d0 = crit * acc[2]
+            ver_str = pkg_ver_strs[pkg][target_idx]
+            ver_tuple = pkg_ver_tuples[pkg][target_idx]
+
+            job = {
+                "deployment_id": did,
+                "package": pkg,
+                "version": ver_str,
+                "target_idx": target_idx,
+                "criticality": crit,
+                "windows_set": wins,
+                "eligible_today": eligible_today,
+                "gain0": net_g0,
+                "score_key": (
+                    int(net_g0 * 1_000_000.0),
+                    int(net_d0 * 1_000_000.0),
+                    cnt,
+                    0,
+                    ver_tuple,
+                ),
+                "is_clean": True,
+                "open_records": clean_exps_for_horizon.get((did, pkg)) if use_horizon_solver else None,
+            }
+            if eligible_today:
+                today_jobs.append(job)
+            if net_g0 > 0.0:
+                positive_jobs.append(job)
+
+    # 6b. Unclean pairs: cached full-package 1D difference-array sweep + suffix-max!
+    #     Keyed by (pkg, sig) WITHOUT `nxt` so deployments at different versions with the
+    #     same open-exposure signature share ONE sweep and answer any `nxt` in O(1)!
+    unclean_suffix_cache: dict[
+        tuple[str, tuple[tuple[int, int, bool], ...]],
+        list[tuple[int, float, float, int, int] | None],
     ] = {}
 
-    for (dep_id, pkg), pair_exps in exps_by_pair.items():
-        dep = dep_by_id.get(dep_id)
-        if dep is None:
-            continue
-        windows_set = dep_windows[dep_id]
-        eligible_today = dow in windows_set
-        if not use_horizon_solver and not eligible_today:
-            continue
-        pkg_rels = rels_with_mask.get(pkg)
-        if not pkg_rels:
-            continue
+    for did, umap in dep_unclean_acc.items():
+        crit = dep_crit[did]
+        eligible_today = did in today_dep_ids
+        wins = dep_windows[did]
+        for pkg, (nxt, u_list) in umap.items():
+            if not u_list:
+                continue
+            vts = pkg_ver_tuples[pkg]
+            r_len = len(vts)
 
-        cur_ver_tuple = dep_pkg_ver[(dep_id, pkg)]
+            sig_items = sorted((a_i, b_i, e_f) for a_i, b_i, e_f, _g, _d in u_list)
+            ck = (pkg, tuple(sig_items))
+            suffix_best = unclean_suffix_cache.get(ck)
+            if suffix_best is None:
+                d_hit = [0] * (r_len + 1)
+                d_adj_g0 = [0.0] * (r_len + 1)
+                d_adj_d0 = [0.0] * (r_len + 1)
+                tot_open_g0 = 0.0
+                tot_open_d0 = 0.0
+                n_open = len(u_list)
 
-        open_mask = 0
-        open_bit_entry: dict[int, tuple[list[float], float, float]] = {}
-        for e in pair_exps:
-            adv_rec = adv_by_id[e["advisory_id"]]
-            bit = adv_rec["bit"]
-            open_mask |= bit
-            open_bit_entry[bit] = _get_open_entry(
-                adv_rec, e["fix_by"], bool(e.get("exploited", False))
-            )
+                for a_i, _b_i, _e_f, og0, od0 in u_list:
+                    tot_open_g0 += og0
+                    tot_open_d0 += od0
+                    _ai, _ap, _sv, _lk, _ie, ng0, nd0, _nb, slices = adv_list[a_i]
+                    dg = og0 - ng0
+                    dd = od0 - nd0
+                    for lo_i, hi_i in slices:
+                        d_hit[lo_i] += 1
+                        d_hit[hi_i] -= 1
+                        if dg != 0.0:
+                            d_adj_g0[lo_i] += dg
+                            d_adj_g0[hi_i] -= dg
+                        if dd != 0.0:
+                            d_adj_d0[lo_i] += dd
+                            d_adj_d0[hi_i] -= dd
 
-        ock = (pkg, cur_ver_tuple, open_mask)
-        outcome_best_ver = outcome_cache.get(ock)
-        if outcome_best_ver is None:
-            outcome_best_ver = {}
-            for cand_tuple, cand_str, aff_mask in pkg_rels:
-                if cand_tuple <= cur_ver_tuple:
-                    continue
-                closed_mask = open_mask & ~aff_mask
-                if closed_mask == 0:
-                    continue
-                new_mask = aff_mask & ~open_mask
-                outcome_best_ver[(closed_mask, new_mask)] = (cand_tuple, cand_str)
-            outcome_cache[ock] = outcome_best_ver
+                all_cnt = pkg_all_cnt[pkg]
+                all_g0 = pkg_all_g0[pkg]
+                all_d0 = pkg_all_d0[pkg]
 
-        if not outcome_best_ver:
-            continue
+                hit_acc = 0
+                ag_acc = 0.0
+                ad_acc = 0.0
+                per_r: list[tuple[tuple[int, int, int, int, int], int, float, float, int, int] | None] = [None] * r_len
 
-        crit = dep["criticality"]
-        pkg_advs = advs_by_pkg.get(pkg, ())
+                for r in range(r_len):
+                    hit_acc += d_hit[r]
+                    ag_acc += d_adj_g0[r]
+                    ad_acc += d_adj_d0[r]
+                    closed_c = n_open - hit_acc
+                    if closed_c <= 0:
+                        continue
+                    new_c = all_cnt[r] - hit_acc
+                    ug0 = tot_open_g0 - all_g0[r] - ag_acc
+                    ud0 = tot_open_d0 - all_d0[r] - ad_acc
+                    skey = (int(ug0 * 1_000_000.0), int(ud0 * 1_000_000.0), closed_c, -new_c, r)
+                    per_r[r] = (skey, r, ug0, ud0, closed_c, new_c)
 
-        best_choice: tuple[
-            tuple[int, int, int, int, tuple[int, int, int]],
-            str,
-            float,
-            int,
-            int,
-        ] | None = None
+                suffix_best = [None] * r_len
+                best_so_far: tuple[tuple[int, int, int, int, int], int, float, float, int, int] | None = None
+                for r in range(r_len - 1, -1, -1):
+                    cand = per_r[r]
+                    if cand is not None and (best_so_far is None or cand[0] > best_so_far[0]):
+                        best_so_far = cand
+                    if best_so_far is not None:
+                        _, br, bug0, bud0, bcc, bnc = best_so_far
+                        suffix_best[r] = (br, bug0, bud0, bcc, bnc)
+                unclean_suffix_cache[ck] = suffix_best
 
-        for (closed_mask, new_mask), (cand_tuple, cand_str) in outcome_best_ver.items():
-            u_g0 = 0.0
-            u_d0 = 0.0
-            m = closed_mask
-            while m:
-                lsb = m & -m
-                _c, g0, d0 = open_bit_entry[lsb]
-                u_g0 += g0
-                u_d0 += d0
-                m ^= lsb
+            cached = suffix_best[nxt]
+            if cached is None:
+                continue
 
-            if new_mask:
-                m = new_mask
-                while m:
-                    lsb = m & -m
-                    adv_rec = pkg_advs[lsb.bit_length() - 1]
-                    u_g0 -= adv_rec["new_g0"]
-                    u_d0 -= adv_rec["new_d0"]
-                    m ^= lsb
+            target_idx, unit_g0, unit_d0, closed_c, new_c = cached
+            net_g0 = crit * unit_g0
+            net_d0 = crit * unit_d0
+            ver_str = pkg_ver_strs[pkg][target_idx]
+            ver_tuple = vts[target_idx]
 
-            net_g0 = crit * u_g0
-            net_d0 = crit * u_d0
-
-            # Quantize to micro-units for exact deterministic comparisons
-            score_key = (
-                int(net_g0 * 1_000_000.0),
-                int(net_d0 * 1_000_000.0),
-                closed_mask.bit_count(),
-                -new_mask.bit_count(),
-                cand_tuple,
-            )
-            if best_choice is None or score_key > best_choice[0]:
-                best_choice = (score_key, cand_str, net_g0, closed_mask, new_mask)
-
-        assert best_choice is not None
-        _score_key, best_ver_str, best_g0, best_closed, best_new = best_choice
-        job = {
-            "deployment_id": dep_id,
-            "package": pkg,
-            "version": best_ver_str,
-            "criticality": crit,
-            "windows_set": windows_set,
-            "eligible_today": eligible_today,
-            "gain0": best_g0,
-            "score_key": _score_key,
-            "closed_mask": best_closed,
-            "new_mask": best_new,
-            "open_bit_entry": open_bit_entry,
-        }
-        if eligible_today:
-            today_jobs.append(job)
-        if best_g0 > 0.0:
-            positive_jobs.append(job)
+            job = {
+                "deployment_id": did,
+                "package": pkg,
+                "version": ver_str,
+                "target_idx": target_idx,
+                "criticality": crit,
+                "windows_set": wins,
+                "eligible_today": eligible_today,
+                "gain0": net_g0,
+                "score_key": (
+                    int(net_g0 * 1_000_000.0),
+                    int(net_d0 * 1_000_000.0),
+                    closed_c,
+                    -new_c,
+                    ver_tuple,
+                ),
+                "is_clean": False,
+                "open_records": [(a_i, b_i, e_f) for a_i, b_i, e_f, _g, _d in u_list] if use_horizon_solver else None,
+            }
+            if eligible_today:
+                today_jobs.append(job)
+            if net_g0 > 0.0:
+                positive_jobs.append(job)
 
     if not today_jobs:
         return []
@@ -612,10 +874,7 @@ def choose(
             for j in today_jobs
         ]
 
-    # 7. Select up to `slots` upgrades:
-    #    - Ordinary scale: full 14-day window-aware horizon optimizer with positive-cycle refinement.
-    #    - Extreme large scale (e.g. 300x30, 1000 slots): bounded O(N log N) greedy fallback
-    #      preserving bundled closures, regression avoidance, overdue cliffs, and likelihood.
+    # 7. Select up to `slots` upgrades
     chosen_pairs: set[tuple[str, str]] = set()
     chosen_upgrades: list[dict[str, str]] = []
 
@@ -673,22 +932,40 @@ def choose(
             else:
                 solver_jobs = positive_jobs
 
+            curve_cache: dict[tuple[int, int, bool], list[float]] = {}
+
+            def _get_curve(a_i: int, b_i: int, e_f: bool) -> list[float]:
+                k = (a_i, b_i, e_f)
+                c = curve_cache.get(k)
+                if c is None:
+                    _, _, sev, lik, _, _, _, _, _ = adv_list[a_i]
+                    c = _unit_curve(sev, e_f, lik, b_i)
+                    curve_cache[k] = c
+                return c
+
             for j in solver_jobs:
-                open_bit_entry = j["open_bit_entry"]
-                closed_curves: list[list[float]] = []
-                m = j["closed_mask"]
-                while m:
-                    lsb = m & -m
-                    closed_curves.append(open_bit_entry[lsb][0])
-                    m ^= lsb
-                new_curves: list[list[float]] = []
-                m = j["new_mask"]
-                if m:
-                    pkg_advs = advs_by_pkg.get(j["package"], ())
-                    while m:
-                        lsb = m & -m
-                        new_curves.append(pkg_advs[lsb.bit_length() - 1]["new_curve"])
-                        m ^= lsb
+                open_recs = j["open_records"] or ()
+                if j["is_clean"]:
+                    closed_curves = [_get_curve(a_i, b_i, e_f) for a_i, b_i, e_f in open_recs]
+                    new_curves: list[list[float]] = []
+                else:
+                    t_idx = j["target_idx"]
+                    open_set = {a_i for a_i, _, _ in open_recs}
+                    closed_curves = []
+                    for a_i, b_i, e_f in open_recs:
+                        slices = adv_list[a_i][8]
+                        still_hit = any(lo_i <= t_idx < hi_i for lo_i, hi_i in slices)
+                        if not still_hit:
+                            closed_curves.append(_get_curve(a_i, b_i, e_f))
+                    new_curves = []
+                    for a_i in pkg_adv_indices.get(j["package"], ()):
+                        if a_i in open_set:
+                            continue
+                        slices = adv_list[a_i][8]
+                        if any(lo_i <= t_idx < hi_i for lo_i, hi_i in slices):
+                            _, _, _, _, is_exp, _, _, nb_i, _ = adv_list[a_i]
+                            new_curves.append(_get_curve(a_i, nb_i, is_exp))
+
                 j["gains"] = _build_job_gains_curve(
                     j["criticality"], closed_curves, new_curves, HORIZON_DAYS
                 )

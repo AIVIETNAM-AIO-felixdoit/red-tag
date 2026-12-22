@@ -649,6 +649,63 @@ class TestPlannerSpecInvariants(unittest.TestCase):
         self.assertEqual(len(plan), 1000)
         self.assertLess(elapsed, 0.3, f"all-windows 300x30 1000-slot choose() took {elapsed:.3f}s (limit <0.3s)")
 
+    def test_dense_180k_exposures_one_pkg_and_no_clean_release(self) -> None:
+        """Regression test for R1 blockers: 1 pkg, 3000 releases, 600 advs x 10 ranges, 180k exposures."""
+        rnd = random.Random(3)
+        vs = [f"1.{i}.0" for i in range(3000)]
+        rels = [{"package": "p0", "version": v, "day": 0} for v in vs]
+        advs = []
+        for i in range(600):
+            ranges = []
+            for _ in range(10):
+                a = rnd.randrange(0, 2999)
+                ranges.append({"introduced": vs[a], "fixed": vs[rnd.randrange(a + 1, min(3000, a + 4))]})
+            # Include one unfixed advisory so NO clean release exists above any version!
+            ranges[0] = {"introduced": None, "fixed": None if i == 0 else vs[rnd.randrange(1500, 3000)]}
+            advs.append(
+                {
+                    "advisory_id": f"A{i}",
+                    "package": "p0",
+                    "ranges": ranges,
+                    "severity": rnd.randint(0, 100),
+                    "likelihood": rnd.randint(0, 1000),
+                    "published_day": 0,
+                    "exploited_day": None,
+                }
+            )
+        deps, exps = [], []
+        for d in range(300):
+            v = vs[d]
+            deps.append(
+                {
+                    "deployment_id": f"d{d}",
+                    "team_id": "t",
+                    "criticality": rnd.randint(1, 5),
+                    "windows": list(range(7)),
+                    "packages": [{"package": "p0", "version": v}],
+                    "last_scan_day": 0,
+                }
+            )
+            for a in advs:
+                exps.append(
+                    {
+                        "deployment_id": f"d{d}",
+                        "advisory_id": a["advisory_id"],
+                        "package": "p0",
+                        "version": v,
+                        "opened_day": 0,
+                        "fix_by": 30,
+                        "exploited": False,
+                        "overdue": False,
+                    }
+                )
+
+        t0 = time.perf_counter()
+        plan = planner.choose(1, 12, deps, rels, advs, exps)
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(len(plan), 12)
+        self.assertLess(elapsed, 0.5, f"dense 180k no-clean choose() took {elapsed:.3f}s (limit <0.5s)")
+
 
 if __name__ == "__main__":
     unittest.main()
